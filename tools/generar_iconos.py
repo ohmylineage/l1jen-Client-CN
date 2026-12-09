@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""客户端自己的图标：透明背景上的一笔红色斜体 L。（带齿轮的那版是原设置程序的，
+现在设置成了游戏里的一个窗口；dibujar() 仍保留它。）
+
+用法：tools/generar_iconos.py [--icns 目录] [--ico]
+  - 写 datos/iconos/lineage.png（1024 × 1024，RGBA）；
+  - 加 --icns（仅 macOS：sips 与 iconutil）时再在指定目录生成 lineage.icns，
+    供打包出的 .app 使用；
+  - 加 --ico 时写 datos/iconos/lineage.ico（Windows：.exe 的图标，经
+    cmake/windows.rc.in）。每个尺寸都直接从图形绘制，不是把 1024 那张缩小。
+
+无第三方依赖：按每像素 2 × 2 采样绘制，并用 zlib 写 PNG。
+"""
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+TAM = 1024
+MUESTRAS = 2  # por lado y por píxel (antialiasing)
+RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+ROJO = (212, 32, 42)
+ROJO_BORDE = (90, 8, 12)
+ACERO = (200, 204, 212)
+ACERO_BORDE = (42, 45, 51)
+
+# 字母 L，坐标 0 到 1（y 向下），这是倾斜之前：竖笔和底笔。
+PALO = (0.28, 0.12, 0.45, 0.86)  # x0, y0, x1, y1
+PIE = (0.28, 0.70, 0.76, 0.86)
+INCLINACION = 0.24  # cuánto se corre a la derecha la parte de arriba (cursiva)
+CORRIMIENTO = -0.07  # para centrar la L inclinada
+BORDE = 0.018
+
+# 设置齿轮：圆心、齿尖半径、齿根半径和孔径。
+ENG_C = (0.79, 0.79)
+ENG_R, ENG_BASE, ENG_AGUJERO, DIENTES = 0.165, 0.128, 0.054, 8
+ENG_HUECO = 0.03  # separación transparente entre el engranaje y la L
+
+
+def en_l(x, y, d=0.0):
+    """¿(x, y) está en la L (agrandada d, para el borde)? Se deshace la inclinación y se mira el rectángulo."""
+    xr = x - CORRIMIENTO - INCLINACION * (PALO[3] - y)
+    for x0, y0, x1, y1 in (PALO, PIE):
+        if x0 - d <= xr <= x1 + d and y0 - d <= y <= y1 + d:
+            return True
+    return False
+
+
+def radio_engranaje(x, y):
+    """Distancia al centro del engranaje y radio del contorno en ese ángulo (dientes trapezoidales)."""
+    dx, dy = x - ENG_C[0], y - ENG_C[1]
+    r = math.hypot(dx, dy)
+    fase = (math.atan2(dy, dx) / (2 * math.pi) * DIENTES) % 1.0
+    # 每个周期中央一个齿：顶面平、两侧斜面。
+    t = min(abs(fase - 0.5) / 0.5, 1.0)  # 0 en el centro del diente, 1 en el centro del hueco
+    if t < 0.32:
+        borde = ENG_R
+    elif t < 0.55:
+        borde = ENG_R - (ENG_R - ENG_BASE) * (t - 0.32) / 0.23
+    else:
+        borde = ENG_BASE
+    return r, borde
+
+
+def color_en(x, y, engranaje):
+    """RGBA (0–255) de una muestra."""
+    if engranaje:
+        r, borde = radio_engranaje(x, y)
+        if ENG_AGUJERO + BORDE < r < borde - BORDE:
+            return ACERO + (255,)
+        if ENG_AGUJERO <= r <= borde:
+            return ACERO_BORDE + (255,)
+        if r < borde + ENG_HUECO:
+            return (0, 0, 0, 0)  # el agujero y el hueco que lo separa de la L
+    if en_l(x, y):
+        return ROJO + (255,) if en_l(x, y, -BORDE) else ROJO_BORDE + (255,)
+    return (0, 0, 0, 0)
+
+
+def dibujar(engranaje, tam=TAM):
+    filas = []
+    muestras = MUESTRAS if tam >= 128 else 4  # más muestras en los chicos: el borde se nota más
+    paso = 1.0 / (tam * muestras)
+    for py in range(tam):
+        fila = bytearray([0])  # filtro PNG "ninguno"
+        for px in range(tam):
+            acc = [0, 0, 0, 0]
+            for sy in range(muestras):
+                y = (py * muestras + sy + 0.5) * paso
+                for sx in range(muestras):
+                    x = (px * muestras + sx + 0.5) * paso
+                    r, g, b, a = color_en(x, y, engranaje)
+                    acc[0] += r * a
+                    acc[1] += g * a
+                    acc[2] += b * a
+                    acc[3] += a
+            if acc[3]:
+                fila += bytes((acc[0] // acc[3], acc[1] // acc[3], acc[2] // acc[3], acc[3] // (muestras * muestras)))
+            else:
+                fila += b"\0\0\0\0"
+        filas.append(bytes(fila))
+    return filas
+
+
+def png(filas):
+    def bloque(tipo, datos):
+        return struct.pack(">I", len(datos)) + tipo + datos + struct.pack(">I", zlib.crc32(tipo + datos) & 0xFFFFFFFF)
+    tam = len(filas)
+    cabecera = struct.pack(">IIBBBBB", tam, tam, 8, 6, 0, 0, 0)  # 8 bits, RGBA
+    return b"\x89PNG\r\n\x1a\n" + bloque(b"IHDR", cabecera) + bloque(b"IDAT", zlib.compress(b"".join(filas), 9)) + bloque(b"IEND", b"")
+
+
+def pixel(filas, x, y):
+    i = 1 + 4 * x
+    return tuple(filas[y][i:i + 4])
+
+
+def comprobar(filas, engranaje):
+    """Que el dibujo sea el pedido: esquinas transparentes, palo y pie rojos, engranaje gris con agujero."""
+    assert pixel(filas, 0, 0)[3] == 0 and pixel(filas, TAM - 1, 0)[3] == 0, "las esquinas deben ser transparentes"
+    palo = int((0.365 + CORRIMIENTO + INCLINACION * (PALO[3] - 0.4)) * TAM), int(0.4 * TAM)
+    assert pixel(filas, *palo) == ROJO + (255,), ("el palo debe ser rojo", pixel(filas, *palo))
+    pie = int((0.40 + CORRIMIENTO + INCLINACION * (PALO[3] - 0.78)) * TAM), int(0.78 * TAM)
+    assert pixel(filas, *pie) == ROJO + (255,), ("el pie debe ser rojo", pixel(filas, *pie))
+    centro = int(ENG_C[0] * TAM), int(ENG_C[1] * TAM)
+    if engranaje:
+        assert pixel(filas, *centro)[3] == 0, "el agujero del engranaje debe ser transparente"
+        anillo = int((ENG_C[0] + (ENG_AGUJERO + ENG_BASE) / 2) * TAM), centro[1]
+        assert pixel(filas, *anillo) == ACERO + (255,), ("el engranaje debe ser gris", pixel(filas, *anillo))
+    else:
+        assert pixel(filas, *centro)[3] == 0, "sin engranaje, esa zona queda transparente"
+
+
+def icns(png_1024, destino):
+    """macOS: .iconset con los tamaños que pide iconutil, desde el PNG de 1024."""
+    with tempfile.TemporaryDirectory() as tmp:
+        conjunto = os.path.join(tmp, "icono.iconset")
+        os.mkdir(conjunto)
+        for lado in (16, 32, 128, 256, 512):
+            for escala in (1, 2):
+                nombre = "icon_%dx%d%s.png" % (lado, lado, "@2x" if escala == 2 else "")
+                subprocess.run(["sips", "-z", str(lado * escala), str(lado * escala), png_1024, "--out",
+                                os.path.join(conjunto, nombre)], check=True, capture_output=True)
+        subprocess.run(["iconutil", "-c", "icns", conjunto, "-o", destino], check=True)
+
+
+TAMANOS_ICO = (16, 20, 24, 32, 40, 48, 64, 128, 256)  # los que usa el Explorador según el DPI
+
+
+def ico(engranaje, destino):
+    """Windows: .ico con una imagen PNG por tamaño (formato admitido desde Windows Vista)."""
+    imagenes = [png(dibujar(engranaje, t)) for t in TAMANOS_ICO]
+    salida = struct.pack("<HHH", 0, 1, len(imagenes))  # ICONDIR: reservado, tipo 1 (ícono), cantidad
+    offset = 6 + 16 * len(imagenes)
+    for t, datos in zip(TAMANOS_ICO, imagenes):
+        lado = 0 if t >= 256 else t  # 0 significa 256
+        # ICONDIRENTRY：宽、高、颜色数、保留、plane 数、每像素位数、大小、偏移
+        salida += struct.pack("<BBBBHHII", lado, lado, 0, 0, 1, 32, len(datos), offset)
+        offset += len(datos)
+    with open(destino, "wb") as f:
+        f.write(salida + b"".join(imagenes))
+
+
+def main():
+    carpeta = os.path.join(RAIZ, "datos", "iconos")
+    os.makedirs(carpeta, exist_ok=True)
+    destino_icns = sys.argv[sys.argv.index("--icns") + 1] if "--icns" in sys.argv else None
+    for nombre, engranaje in (("lineage", False),):  # 设置程序那个已经不需要了：它就是游戏里的一个窗口
+        filas = dibujar(engranaje)
+        comprobar(filas, engranaje)
+        ruta = os.path.join(carpeta, nombre + ".png")
+        with open(ruta, "wb") as f:
+            f.write(png(filas))
+        print(ruta)
+        if "--ico" in sys.argv:
+            ico(engranaje, os.path.join(carpeta, nombre + ".ico"))
+            print(os.path.join(carpeta, nombre + ".ico"))
+        if destino_icns:
+            os.makedirs(destino_icns, exist_ok=True)
+            icns(ruta, os.path.join(destino_icns, nombre + ".icns"))
+            print(os.path.join(destino_icns, nombre + ".icns"))
+
+
+if __name__ == "__main__":
+    main()

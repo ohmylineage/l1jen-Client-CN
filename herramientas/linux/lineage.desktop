@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lineage
+Comment=Lineage 1 客户端
+Comment[en]=Lineage 1 client
+Exec=lineage
+Icon=lineage
+Terminal=false
+Categories=Game;RolePlaying;

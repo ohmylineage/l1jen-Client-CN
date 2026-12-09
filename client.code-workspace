@@ -1,0 +1,14 @@
+{
+	"folders": [
+		{
+			"name": "client",
+			"path": "."
+		}
+	],
+	"settings": {
+		"files.exclude": {
+			"build": true,
+			"**/.git": false
+		}
+	}
+}
